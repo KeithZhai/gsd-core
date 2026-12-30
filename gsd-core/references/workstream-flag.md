@@ -82,7 +82,10 @@ Every workstream-scoped workflow parses the `--ws <name>` it was started with ou
 carried over between them) and sets `GSD_WS`:
 - `GSD_WS` is `--ws <name>` when the command was started with `--ws`, and empty otherwise
   (flat mode, backward compatible). It is always re-assigned, so a stale value never leaks in.
-- Every `gsd_run query agent-skills <agent>`, `gsd_run query init.*` and `gsd_run loop render-hooks`
+- A fence that does not parse the arguments starts with `: "${GSD_WS?}"`: it stops when
+  `GSD_WS` was never assigned and passes when it is empty. The file says once, in prose before
+  the first such fence, how the model assigns it in each shell.
+- Every `: "${GSD_WS?}"; gsd_run query agent-skills <agent> ${GSD_WS:+--ws=${GSD_WS##* }}`, `gsd_run query init.*` and `gsd_run loop render-hooks`
   call in those workflows forwards it as the single token `${GSD_WS:+--ws=${GSD_WS##* }}`, and in
   `plan-phase.md` and the files under `plan-phase/` so does every other phase-scoped call: the
   probes, the gates, the plan counts, the planning record and the commits (under a
@@ -151,7 +154,7 @@ first. The reserved list has a single owner
 ## CLI Usage
 
 ```bash
-# All gsd_run query commands accept --ws
+# All query commands accept --ws
 gsd_run query state.json --ws feature-a
 gsd_run query find-phase 3 --ws feature-b
 

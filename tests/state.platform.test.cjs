@@ -25,6 +25,7 @@
  *   case-insensitive filesystem (symlink-keyword, process-platform, case-sensitivity).
  * - "fails without blocking" (#7456, a FIFO at STATE.md) — creates a real FIFO
  *   with `mkfifo` for the verifying executor's read (process-platform).
+ * - "#7460: a symlinked phase folder" — a real directory link (symlink-keyword).
  */
 
 const { test, describe } = require('node:test');
@@ -366,5 +367,47 @@ describe('applyStateWriteIntent — a FIFO at STATE.md', () => {
       () => applyStateWriteIntent(statePath, intent, [], resolveProjectContext(dir)),
       { code: 'ENXIO' },
     );
+  });
+});
+
+describe('#7458: the section commands on a STATE.md that is a device', () => {
+  const { runGsdToolsCaptured, createTempProject, cleanup } = require('./helpers.cjs');
+  const commands = [
+    ['add-blocker', '--text', 't'],
+    ['add-decision', '--summary', 's'],
+    ['add-roadmap-evolution', '--note', 'n'],
+    ['resolve-blocker', '--text', 't'],
+    ['record-metric', '--phase', '2', '--plan', '1', '--duration', '5min'],
+    ['record-session', '--stopped-at', 'x'],
+  ];
+  for (const args of commands) {
+    test(`${args[0]} on a link to /dev/zero exits 1 at once`, { skip: process.platform === 'win32' ? 'POSIX-only: /dev/zero' : false }, (t) => {
+      const dir = createTempProject('gsd-7458-device-');
+      t.after(() => cleanup(dir));
+      fs.symlinkSync('/dev/zero', path.join(dir, '.planning', 'STATE.md'));
+      const result = runGsdToolsCaptured(['state', ...args], dir);
+      assert.strictEqual(result.exitCode, 1, result.stderr);
+      assert.match(result.stderr, /ENXIO/);
+    });
+  }
+});
+
+describe('#7460: a symlinked phase folder', () => {
+  const { runGsdToolsCaptured, createTempProject, cleanup } = require('./helpers.cjs');
+
+  test('#7460: advance-plan answers `no_plans` and writes nothing', (t) => {
+    const dir = createTempProject('gsd-7460-link-');
+    t.after(() => cleanup(dir));
+    const planning = path.join(dir, '.planning');
+    const state = '# Project State\n\n## Current Position\n\nPhase: 1\nPlan: 1 of 1\nStatus: In progress\n';
+    fs.writeFileSync(path.join(planning, 'STATE.md'), state);
+    fs.mkdirSync(path.join(planning, 'elsewhere'));
+    fs.writeFileSync(path.join(planning, 'elsewhere', '01-01-PLAN.md'), '# p\n');
+    fs.mkdirSync(path.join(planning, 'phases'), { recursive: true });
+    fs.symlinkSync(path.join(planning, 'elsewhere'), path.join(planning, 'phases', '01-one'), 'junction');
+    const result = runGsdToolsCaptured(['state', 'advance-plan'], dir);
+    assert.strictEqual(result.exitCode, 0, result.stderr);
+    assert.strictEqual(JSON.parse(result.stdout).reason, 'no_plans');
+    assert.strictEqual(fs.readFileSync(path.join(planning, 'STATE.md'), 'utf8'), state);
   });
 });

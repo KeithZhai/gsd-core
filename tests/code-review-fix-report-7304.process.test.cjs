@@ -20,7 +20,6 @@ const { gitOrThrow } = require('./helpers/git-fixture.cjs');
 const { stepRegion } = require('./helpers/workflow-step.cjs');
 const { splitLines } = require('../gsd-core/bin/lib/text-lines.cjs');
 const { SEAM_DEFAULT_TIMEOUT_MS } = require('./helpers/timeouts.cjs');
-const { findDispatchCallSpans } = require('../bin/install.js');
 
 const ROOT = path.resolve(__dirname, '..');
 const WORKFLOWS = path.join(ROOT, 'gsd-core', 'workflows');
@@ -52,12 +51,16 @@ function shippedParts() {
   const whileAt = lines.findIndex((l) => l.trim().startsWith('while ['));
   const doneAt = lines.findIndex((l) => l === '  done');
   assert.ok(whileAt > 0 && doneAt > whileAt, 'the loop fence has a while … done');
+  // The entry part starts inside the AUTO_MODE `if`, which the fence's last `fi` closes; `shell()` sets GSD_WS.
+  const autoAt = lines.findIndex((l) => l.startsWith('if [ "$AUTO_MODE"'));
+  assert.ok(autoAt >= 0 && autoAt < whileAt, 'the loop fence opens the AUTO_MODE if before the while');
   const body = lines.slice(whileAt + 1, doneAt).join('\n');
-  const calls = findDispatchCallSpans(body, 'Agent');
+  // The loop hands over at a `DISPATCH <agent>` line; the `Agent()` call itself stands under the fence.
   const callOf = (role) => {
-    const span = calls.find((s) => body.slice(s.start, s.end).includes(`subagent_type="${role}"`));
-    assert.ok(span, `the loop dispatches ${role}`);
-    return span;
+    const handOver = `echo "DISPATCH ${role}" >&2; exit 70`;
+    const start = body.indexOf(handOver);
+    assert.ok(start >= 0, `the loop dispatches ${role}`);
+    return { start, end: start + handOver.length };
   };
   const reviewer = callOf('gsd-code-reviewer');
   const fixer = callOf('gsd-code-fixer');
@@ -65,7 +68,7 @@ function shippedParts() {
   return {
     spawn: spawn[0],
     afterSpawn: spawn.slice(1, 3).join('\n'), // the two fences between the spawn and the failure handling
-    loopEntry: lines.slice(1, whileAt).join('\n'),
+    loopEntry: lines.slice(autoAt + 1, whileAt).join('\n'),
     beforeReviewer: body.slice(0, reviewer.start),
     beforeFixer: body.slice(reviewer.end, fixer.start),
     afterFixer: body.slice(fixer.end),
@@ -119,7 +122,7 @@ function shell(p, interpreter, lines, { auto, vars = {} }) {
   const values = {
     PHASE_DIR: p.rel, PADDED_PHASE: '01', PHASE_NUMBER: '01', PHASE_ARG: '1', FIX_SCOPE: 'critical_warning',
     REVIEW_PATH: `${p.rel}/01-REVIEW.md`, FIX_REPORT_PATH: `${p.rel}/${STEM}.md`, REVIEW_DEPTH: 'standard',
-    AUTO_MODE: String(auto), COMMIT_DOCS: 'true', ...vars,
+    AUTO_MODE: String(auto), COMMIT_DOCS: 'true', GSD_WS: '', ...vars,
   };
   const script = [
     `cd ${JSON.stringify(p.dir)}`,
@@ -295,6 +298,42 @@ describe('#7304 — a fix report of an earlier pass is not taken for the current
     // The exit is what keeps the commit and the summary from running on the old report.
     assert.strictEqual(run.halted && run.halted.exitCode, 1, 'the run stops with an error');
   });
+
+  for (const [interpreter, skip] of [['bash', BASH_SKIP], ['zsh', ZSH_SKIP]]) {
+    test(`a report path that is a link stops the run before anything is written (real ${interpreter}, git, node)`, { skip }, (t) => {
+      const p = phase(t);
+      const src = fs.readFileSync(path.join(WORKFLOWS, 'code-review-fix.md'), 'utf8');
+      const fence = bashFences(stepRegion(src, 'initialize')).find((f) => f.includes('FIX_REPORT_PATH='));
+      const run = () => shell(p, interpreter, [fence, 'echo "@@PAST@@"'], { auto: true });
+      const names = [
+        'REVIEW', 'REVIEW-FIX', 'REVIEW-FIX.previous', 'REVIEW-CARRIED',
+        'REVIEW.iter2', 'REVIEW.iter3', 'REVIEW-FIX.iter2', 'REVIEW-FIX.iter3',
+      ].map((s) => `01-${s}.md`);
+      const file = path.join(p.dir, 'target-file');
+      const directory = path.join(p.dir, 'target-dir');
+      const gone = path.join(p.dir, 'target-gone');
+      fs.writeFileSync(file, 'keep\n');
+      fs.mkdirSync(directory);
+      const cases = [...names.map((name) => [name, file]), ['01-REVIEW-FIX.md', gone], ['01-REVIEW-FIX.previous.md', directory]];
+      for (const [name, target] of cases) {
+        const kept = p.read(name);
+        if (kept !== null) fs.unlinkSync(p.file(name));
+        fs.symlinkSync(target, p.file(name));
+        const r = run();
+        assert.strictEqual(r.exitCode, 1, `${name}: ${r.stdout}${r.stderr}`);
+        assert.ok(r.stdout.includes(name), `the message names ${name}: ${r.stdout}`);
+        assert.ok(!r.stdout.includes('@@PAST@@'), `${name}: nothing after the check runs`);
+        fs.unlinkSync(p.file(name));
+        if (kept !== null) p.write(name, kept);
+      }
+      assert.strictEqual(fs.readFileSync(file, 'utf8'), 'keep\n');
+      assert.deepStrictEqual(fs.readdirSync(directory), []);
+      assert.ok(!fs.existsSync(gone), 'the dangling link target is not created');
+      const clean = run();
+      assert.strictEqual(clean.exitCode, 0, clean.stderr);
+      assert.ok(clean.stdout.includes('@@PAST@@'), clean.stdout);
+    });
+  }
 
   for (const [interpreter, skip] of [['bash', BASH_SKIP], ['zsh', ZSH_SKIP]]) {
     test(`a tracked report that a later pass does not replace leaves a clean tree (real ${interpreter}, git, node)`, { skip }, (t) => {
